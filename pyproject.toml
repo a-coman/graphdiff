@@ -1,0 +1,10 @@
+[project]
+name = "graphdiff"
+version = "0.1.0"
+description = "Graph-kernel (shortest-path and Weisfeiler-Lehman) dissimilarity for SOIL object diagrams"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "grakel>=0.1.10",
+    "numpy>=2.3.3",
+]

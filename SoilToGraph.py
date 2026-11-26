@@ -1,10 +1,28 @@
 """
-Parse an instance in the .SOIL format and return its graph representation, i.e., adgency_matrix, node_labels, and edges.
-adgency_matrix, node_labels, edges = SoilToGraph.soilToGraph(text)
+Parse an instance in the .SOIL format and return its graph representation.
+
+    adjacency_matrix, node_labels, edges = SoilToGraph.soilToGraph(text)
+
+Objects are nodes labeled by their class and links are edges labeled by their
+association, i.e., edges are (source_id, target_id, association) triples.
+The parsing follows the one of the GED tool (ged/soil_to_graph.py), so both
+tools build the same graphs.
+
+Two graph variants are provided for graph kernels, which only use node labels:
+
+- nodeLabeledGraph: objects as nodes, links as unlabeled edges.
+- associationLabeledGraph: every link is subdivided into an extra node labeled
+  by its association, e.g., Person - Ownership - Account, so that the kernel
+  also sees association names and parallel links between the same objects.
 """
 
 import re
+
 import EdgeToAdjacency
+
+REGEX_LABELS = re.compile(r"^\s*!\s*new\s+(\w+)\s*\(\s*'([^']+)'\s*\)")
+REGEX_EDGES = re.compile(r"^\s*!\s*insert\s*\(([^)]+)\)\s+into\s+(\w+)")
+
 
 class Pair(object):
     """Entity pair with incremental ID and type, e.g. 0 - Bank"""
@@ -12,55 +30,87 @@ class Pair(object):
         self.id = id
         self.type = type
 
+
 def soilToGraph(text):
-    """Parse an instance in the .SOIL format and return its graph representation, i.e., adgency_matrix, node_labels, and edges."""
+    """Parse a .SOIL instance and return (adjacency_matrix, node_labels, edges).
 
-    entity_map = {}     # Maps entity names to their IDs and types
-    node_labels = {}    # Stores node labels as {id: entity_type}
-    edges = []          # Stores edges as [(edgei1, edgej1), (edgei2, edgej2), ...]
-    entity_indice = 0   # Incremental id for entities
+    The adjacency matrix counts parallel links, edges are
+    (source_id, target_id, association) triples.
+    """
 
-    regex_labels = r"!\s*new\s+(\w+)\s*\(\s*'([^']+)'\s*\)"
-    pattern_labels = re.compile(regex_labels)
+    entity_map = {}         # Maps entity names to their IDs and types
+    node_labels = {}        # Stores node labels as {id: entity_type}
+    unresolved_edges = []   # (source_name, target_name, association)
+    entity_indice = 0       # Incremental id for entities
 
-    regex_edges = r"!\s*insert\s*\(([^)]+)\)\s+into\s+\w+"
-    pattern_edges = re.compile(regex_edges)
-
-    for line in text.split("\n"):
-        matcher_labels = pattern_labels.search(line)
-        matcher_edges = pattern_edges.search(line)
-
+    for line in text.splitlines():
+        matcher_labels = REGEX_LABELS.match(line)
         if matcher_labels:
             entity_type = matcher_labels.group(1)
             entity_name = matcher_labels.group(2)
+            # Repeated creation statements refer to the same named SOIL object.
+            if entity_name in entity_map:
+                if entity_map[entity_name].type != entity_type:
+                    raise ValueError(
+                        "Object {0!r} is declared with conflicting types: {1!r} and {2!r}".format(
+                            entity_name, entity_map[entity_name].type, entity_type))
+                continue
             entity_map[entity_name] = Pair(entity_indice, entity_type)
-
-            # Add to node_labels dictionary
             node_labels[entity_indice] = entity_type
-
             entity_indice += 1
             continue
 
+        matcher_edges = REGEX_EDGES.match(line)
         if matcher_edges:
-            edges_str = matcher_edges.group(1)
-            split_edges = edges_str.split(",")
-            source = split_edges[0].strip()
-            target = split_edges[1].strip()
+            split_edges = matcher_edges.group(1).split(",", 1)
+            if len(split_edges) != 2:
+                continue
+            unresolved_edges.append(
+                (split_edges[0].strip(), split_edges[1].strip(), matcher_edges.group(2)))
 
-            # Get IDs of source and target entities
-            edgei = entity_map[source].id
-            edgej = entity_map[target].id
+    # Resolve after parsing so relationships may precede their declarations.
+    edges = []
+    for source, target, association in unresolved_edges:
+        missing = [name for name in (source, target) if name not in entity_map]
+        if missing:
+            raise ValueError("Relationship {0!r} references undeclared object(s): {1}".format(
+                association, ", ".join(missing)))
+        edges.append((entity_map[source].id, entity_map[target].id, association))
 
-            # Add to edges list
-            edges.append((edgei, edgej))
-
-    # Print
-    for entity_name, pair in entity_map.items():
-        print("Entity Name: {}, ID: {}, Type: {}".format(entity_name, pair.id, pair.type))
-    
-    # Results
     adgency_matrix = EdgeToAdjacency.convert_to_adjacency_matrix(edges, len(node_labels))
     return adgency_matrix, node_labels, edges
+
+
+def _binary(adjacency):
+    """Collapse link counts to 0/1, since kernels read weights as edge lengths."""
+    return [[1 if value else 0 for value in row] for row in adjacency]
+
+
+def nodeLabeledGraph(node_labels, edges):
+    """Objects as nodes labeled by class, links as unlabeled edges.
+
+    Parallel links between the same two objects collapse into one edge.
+    """
+    adjacency = EdgeToAdjacency.convert_to_adjacency_matrix(edges, len(node_labels))
+    return _binary(adjacency), dict(node_labels)
+
+
+def associationLabeledGraph(node_labels, edges):
+    """Subdivide every link into a node labeled by its association.
+
+    A link (a, b, Assoc) becomes a - Assoc - b, so the kernel sees association
+    names and parallel links between the same objects stay apart.
+    """
+    labels = dict(node_labels)
+    subdivided = []
+    next_id = len(node_labels)
+    for source, target, association in edges:
+        labels[next_id] = association
+        subdivided.append((source, next_id))
+        subdivided.append((next_id, target))
+        next_id += 1
+    adjacency = EdgeToAdjacency.convert_to_adjacency_matrix(subdivided, next_id)
+    return _binary(adjacency), labels
 
 
 # Main for testing purposes
@@ -96,18 +146,10 @@ if __name__ == "__main__":
     !insert (person3, account3) into Use
     !insert (bank2, account2) into AccountOfBanks
     !insert (bank2, account3) into AccountOfBanks
-
-    !new Bank('bank2')
-    !bank2.country := 'India'
-    !bank2.name := 'Bharat Bank'
-    !bank2.bic := 'INBBINBB'
     """
-
-    adgency_matrix, node_labels, edges = soilToGraph(text)
-    
-    print("Edges: "), 
+    adjacency, labels, edges = soilToGraph(text)
+    print(adjacency)
+    print(labels)
     print(edges)
-    print("Adjacency matrix: "), 
-    print(adgency_matrix)
-    print("Node labels: "), 
-    print(node_labels)
+    print(nodeLabeledGraph(labels, edges))
+    print(associationLabeledGraph(labels, edges))

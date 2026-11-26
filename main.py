@@ -83,15 +83,75 @@ def array_to_markdown_table(matrix, names):
     return "\n".join([header, separator] + rows)
 
 
-def process_experiment(experiment_path, output_name):
-    # Import here so discovery and --dry-run work before dependencies are installed.
-    import numpy as np
-    from grakel import Graph
-    from grakel.kernels import ShortestPath
+KERNELS = ("sp", "wl")
+KERNEL_NAMES = {
+    "sp": "Shortest-path kernel (GraKeL ShortestPath, normalized)",
+    "wl": "Weisfeiler-Lehman subtree kernel (GraKeL WeisfeilerLehman + VertexHistogram, normalized)",
+}
+VARIANTS = (
+    ("nodes", "Node labels only (objects labeled by class, links as unlabeled edges)"),
+    ("associations", "Association labels (every link subdivided into a node labeled by its association)"),
+)
+# Subdividing links doubles the hops between objects, so the association
+# variant runs twice as many WL iterations to cover the same object neighborhood.
+WL_ITERATION_FACTOR = {"nodes": 1, "associations": 2}
 
-    graphs = []
-    graph_names = []
-    result = ["# Adj, edge, label\n```\n"]
+
+def wl_iterations_for(variant, wl_iterations):
+    return wl_iterations * WL_ITERATION_FACTOR[variant]
+
+
+def variant_description(kernel_name, variant, description, wl_iterations):
+    if kernel_name != "wl":
+        return description
+    return "{0}. WL iterations: {1}.".format(
+        description, wl_iterations_for(variant, wl_iterations)
+    )
+
+
+def build_kernel(kernel_name, wl_iterations):
+    from grakel.kernels import ShortestPath, VertexHistogram, WeisfeilerLehman
+
+    if kernel_name == "sp":
+        return ShortestPath(normalize=False)
+    return WeisfeilerLehman(
+        n_iter=wl_iterations, base_graph_kernel=VertexHistogram, normalize=False
+    )
+
+
+def normalize_kernel(raw):
+    """Cosine-normalize a kernel matrix, k(x, y) = K(x, y) / sqrt(K(x, x) K(y, y)).
+
+    A graph without features (e.g., no shortest paths for a single object) has
+    K(x, x) = 0. As for GED, where D(empty, empty) = 0, two such graphs get
+    similarity 1 and a featureless graph gets similarity 0 to any other graph.
+    Returns the normalized matrix and the number of featureless graphs.
+    """
+    import numpy as np
+
+    diagonal = np.diag(raw).astype(float)
+    empty = diagonal <= 0
+    scale = np.sqrt(np.where(empty, 1.0, diagonal))
+    kernel = raw / np.outer(scale, scale)
+    kernel[empty, :] = 0.0
+    kernel[:, empty] = 0.0
+    kernel[np.ix_(empty, empty)] = 1.0
+    return kernel, int(empty.sum())
+
+
+def upper_triangle_summary(matrix):
+    """Mean and standard deviation over unordered pairs (i < j)."""
+    import numpy as np
+
+    values = matrix[np.triu_indices(matrix.shape[0], k=1)]
+    if values.size == 0:
+        return float("nan"), float("nan"), 0
+    return float(np.mean(values)), float(np.std(values)), int(values.size)
+
+
+def load_graphs(experiment_path):
+    """Parse every eligible .soil file of an experiment."""
+    instances = []
     cot_experiment = is_cot_experiment(experiment_path)
 
     for generation_number, generation_name in generation_directories(experiment_path):
@@ -104,48 +164,121 @@ def process_experiment(experiment_path, output_name):
             if not os.path.isfile(input_path):
                 continue
 
-            relative_name = os.path.join(generation_name, filename)
-            print("  Processing {0}".format(relative_name))
-            adjacency, labels, edges = SoilToGraph.soilToGraph(read_file(input_path))
+            _, labels, edges = SoilToGraph.soilToGraph(read_file(input_path))
+            instances.append((os.path.join(generation_name, filename), labels, edges))
 
-            result.extend(
-                [
-                    "Adj{0}-{1}: {2}\n\n".format(
-                        generation_number, filename, adjacency
-                    ),
-                    "Labels{0}-{1}: {2}\n\n".format(
-                        generation_number, filename, labels
-                    ),
-                    "Edges{0}-{1}: {2}\n\n".format(
-                        generation_number, filename, edges
-                    ),
-                ]
-            )
-            graphs.append(Graph(initialization_object=adjacency, node_labels=labels))
-            graph_names.append(relative_name)
-
-    if not graphs:
+    if not instances:
         raise ValueError("no eligible .soil files found")
+    return instances
 
-    kernel = ShortestPath(normalize=True).fit_transform(graphs)
-    dissimilarity = np.sqrt(np.clip(1.0 - kernel, 0.0, 1.0))
-    result.extend(
-        [
-            "```\n# Kernel:\n```\n",
-            str(kernel),
-            "\n```\n# Kernel 2D table:\n",
-            array_to_markdown_table(kernel, graph_names),
-            "\n# Normalized dissimilarity:\n```\n",
-            str(dissimilarity),
-            "\n```\n# Normalized dissimilarity 2D table:\n",
-            array_to_markdown_table(dissimilarity, graph_names),
-            "\n",
-        ]
+
+def compute_dissimilarities(instances, kernel_name, wl_iterations):
+    """Return {variant: (kernel, dissimilarity)} for one kernel."""
+    import numpy as np
+    from grakel import Graph
+
+    builders = {
+        "nodes": SoilToGraph.nodeLabeledGraph,
+        "associations": SoilToGraph.associationLabeledGraph,
+    }
+    results = {}
+    for variant, _ in VARIANTS:
+        graphs = []
+        for _, labels, edges in instances:
+            adjacency, graph_labels = builders[variant](labels, edges)
+            graphs.append(Graph(initialization_object=adjacency, node_labels=graph_labels))
+        raw = build_kernel(
+            kernel_name, wl_iterations_for(variant, wl_iterations)
+        ).fit_transform(graphs)
+        kernel, featureless = normalize_kernel(np.asarray(raw, dtype=float))
+        dissimilarity = np.sqrt(np.clip(1.0 - kernel, 0.0, 1.0))
+        np.fill_diagonal(dissimilarity, 0.0)
+        results[variant] = (kernel, dissimilarity, featureless)
+    return results
+
+
+def kernel_report(instances, results, kernel_name, wl_iterations):
+    graph_names = [name for name, _, _ in instances]
+    result = [
+        "# {0}\n\n".format(KERNEL_NAMES[kernel_name]),
+        "Normalized dissimilarity is `sqrt(1 - k(x, y))` with the normalized kernel "
+        "`k(x, y) = K(x, y) / sqrt(K(x, x) K(y, y))`. It lies in [0, 1]: 0 denotes "
+        "graphs with the same proportions of patterns, higher values denote greater "
+        "structural diversity. Because of the normalization, the score is largely "
+        "insensitive to instance size.\n\n",
+        "# Summary\n\n",
+        "| Variant | Graphs | Featureless graphs | Pairs | Mean | Std |\n",
+        "|---|---|---|---|---|---|\n",
+    ]
+    for variant, _ in VARIANTS:
+        mean, std, pairs = upper_triangle_summary(results[variant][1])
+        result.append(
+            "| {0} | {1} | {2} | {3} | {4:.4f} | {5:.4f} |\n".format(
+                variant, len(instances), results[variant][2], pairs, mean, std
+            )
+        )
+    result.append(
+        "\nFeatureless graphs have a zero kernel feature vector, e.g., a single "
+        "object has no shortest paths. Two of them get dissimilarity 0 and a "
+        "featureless graph gets dissimilarity 1 to any other graph.\n\n"
     )
 
-    output_path = os.path.join(experiment_path, output_name)
-    save_file("".join(result), output_path)
-    return output_path, len(graphs)
+    for variant, description in VARIANTS:
+        kernel, dissimilarity, _ = results[variant]
+        result.extend(
+            [
+                "# Variant: {0}\n\n{1}\n\n".format(
+                    variant,
+                    variant_description(kernel_name, variant, description, wl_iterations),
+                ),
+                "## Normalized dissimilarity 2D table\n\n",
+                array_to_markdown_table(dissimilarity, graph_names),
+                "\n\n## Kernel 2D table\n\n",
+                array_to_markdown_table(kernel, graph_names),
+                "\n\n",
+            ]
+        )
+
+    result.append("# Adj, edge, label\n```\n")
+    for name, labels, edges in instances:
+        result.append("Labels-{0}: {1}\n\n".format(name, labels))
+        result.append("Edges-{0}: {1}\n\n".format(name, edges))
+    result.append("```\n")
+    return "".join(result)
+
+
+def process_experiment(experiment_path, output_prefix, kernels, wl_iterations):
+    """Write <prefix>_<kernel>.md per kernel and return the summaries."""
+    instances = load_graphs(experiment_path)
+    summaries = {}
+    output_paths = []
+    for kernel_name in kernels:
+        results = compute_dissimilarities(instances, kernel_name, wl_iterations)
+        output_path = os.path.join(
+            experiment_path, "{0}_{1}.md".format(output_prefix, kernel_name)
+        )
+        save_file(kernel_report(instances, results, kernel_name, wl_iterations), output_path)
+        output_paths.append(output_path)
+        for variant, _ in VARIANTS:
+            summaries[(kernel_name, variant)] = upper_triangle_summary(results[variant][1])
+    return output_paths, len(instances), summaries
+
+
+def summary_table(rows, kernels):
+    """Markdown table with one row per experiment and one column per kernel/variant."""
+    columns = [(kernel, variant) for kernel in kernels for variant, _ in VARIANTS]
+    header = "| Experiment | " + " | ".join(
+        "{0} {1}".format(kernel.upper(), variant) for kernel, variant in columns
+    ) + " |"
+    separator = "|---|" + "|".join(["---"] * len(columns)) + "|"
+    lines = [header, separator]
+    for name, summaries in rows:
+        cells = [
+            "{0:.2f} ± {1:.2f}".format(summaries[column][0], summaries[column][1])
+            for column in columns
+        ]
+        lines.append("| {0} | {1} |".format(name, " | ".join(cells)))
+    return "\n".join(lines)
 
 
 def parse_arguments(argv):
@@ -166,9 +299,22 @@ def parse_arguments(argv):
         help="Dataset or individual experiment directory",
     )
     parser.add_argument(
-        "--output-name",
-        default="grakel.md",
-        help="Output filename created in each experiment (default: grakel.md)",
+        "--output-prefix",
+        default="grakel",
+        help="Output files are <prefix>_sp.md and <prefix>_wl.md (default: grakel)",
+    )
+    parser.add_argument(
+        "--kernel",
+        choices=("sp", "wl", "all"),
+        default="all",
+        help="Graph kernel to compute (default: all)",
+    )
+    parser.add_argument(
+        "--wl-iterations",
+        type=int,
+        default=2,
+        help="Weisfeiler-Lehman iterations for the node-label variant; the "
+        "association variant uses twice as many (default: 2)",
     )
     parser.add_argument(
         "--dry-run",
@@ -205,17 +351,25 @@ def main(argv=None):
             print(experiment_path)
         return 0
 
+    kernels = KERNELS if arguments.kernel == "all" else (arguments.kernel,)
     failures = []
+    rows = []
     for index, experiment_path in enumerate(experiments, start=1):
         print("[{0}/{1}] {2}".format(index, len(experiments), experiment_path))
         try:
-            output_path, graph_count = process_experiment(
-                experiment_path, arguments.output_name
+            output_paths, graph_count, summaries = process_experiment(
+                experiment_path, arguments.output_prefix, kernels, arguments.wl_iterations
             )
-            print("  Wrote {0} graphs to {1}".format(graph_count, output_path))
+            for output_path in output_paths:
+                print("  Wrote {0} graphs to {1}".format(graph_count, output_path))
+            rows.append((os.path.relpath(experiment_path, dataset_path), summaries))
         except Exception as error:
             failures.append((experiment_path, error))
             print("  FAILED: {0}".format(error), file=sys.stderr)
+
+    if rows:
+        print("\nMean ± std normalized dissimilarity over instance pairs:\n")
+        print(summary_table(rows, kernels))
 
     if failures:
         print("\n{0} experiment(s) failed:".format(len(failures)), file=sys.stderr)
@@ -223,7 +377,7 @@ def main(argv=None):
             print("- {0}: {1}".format(experiment_path, error), file=sys.stderr)
         return 1
 
-    print("Completed all {0} experiment(s).".format(len(experiments)))
+    print("\nCompleted all {0} experiment(s).".format(len(experiments)))
     return 0
 
 
