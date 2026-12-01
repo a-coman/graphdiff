@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Run GraphDiff for every experiment contained in a dataset directory."""
+"""Compute GraKeL kernels for every experiment contained in a dataset directory."""
 
 from __future__ import print_function
 

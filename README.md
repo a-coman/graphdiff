@@ -102,9 +102,6 @@ adj_matrix -> [[0, 1], [1, 0]]
 node_labels -> {0: 'Person', 1: 'Account'}
 ```
 
-#### ``GraphDiff.py`` 
-Parses a .SOIL file to String, gets its graph representation using SoilToGraph, and computes graph similarities with the shortest-path kernel of GraKeL.
-
 ## Installation
 The project uses [uv](https://docs.astral.sh/uv/) and Python 3.13. No manual setup is needed, since `uv run` creates the environment from `pyproject.toml` and `uv.lock` on first use (see the commands in Usage).
 
